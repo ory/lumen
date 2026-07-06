@@ -17,6 +17,7 @@ package merkle
 
 import (
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -44,10 +45,30 @@ func DefaultSkip(relPath string, isDir bool) bool {
 	return !strings.HasSuffix(base, ".go")
 }
 
-
 const merkleWorkers = 8
 
 const maxFileSize = 10 * 1024 * 1024 // 10 MB
+
+// isSkippableReadErr reports whether an error encountered while walking or
+// reading a single entry during tree building is transient/environmental and
+// should skip that one entry rather than abort the whole build.
+//
+// A Merkle scan runs over a live filesystem: files legitimately vanish between
+// the walk and the read (temp/cache churn — a TOCTOU race), are unreadable due
+// to permissions, or, on Windows, are held open by another process. None of
+// these should fail the entire index — the entry is simply omitted from this
+// snapshot and picked up on a later scan. Genuinely unexpected errors (I/O
+// faults, ENOSPC, corruption) still propagate.
+//
+// Permission (fs.ErrPermission) and not-exist (fs.ErrNotExist) are classified
+// cross-platform; fs.ErrNotExist also covers Windows ERROR_FILE_NOT_FOUND and
+// ERROR_PATH_NOT_FOUND. Platform-specific transient errors (Windows sharing/
+// lock violations) are delegated to isPlatformSkippableErr.
+func isSkippableReadErr(err error) bool {
+	return errors.Is(err, fs.ErrPermission) ||
+		errors.Is(err, fs.ErrNotExist) ||
+		isPlatformSkippableErr(err)
+}
 
 // BuildTree walks rootDir and computes a Merkle tree.
 // File reads are parallelized across up to merkleWorkers goroutines.
@@ -75,7 +96,7 @@ func collectFilePaths(rootDir string, skip SkipFunc) ([]string, error) {
 	var relPaths []string
 	err := filepath.WalkDir(rootDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			if os.IsPermission(err) {
+			if isSkippableReadErr(err) {
 				if d != nil && d.IsDir() {
 					return filepath.SkipDir
 				}
@@ -133,7 +154,7 @@ func hashFilesInParallel(rootDir string, relPaths []string) (*Tree, error) {
 			for rel := range work {
 				data, err := os.ReadFile(filepath.Join(rootDir, rel))
 				if err != nil {
-					if os.IsPermission(err) {
+					if isSkippableReadErr(err) {
 						continue
 					}
 					results <- result{err: err}
