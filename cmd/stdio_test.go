@@ -334,6 +334,44 @@ func TestIndexerCache_GetOrCreate_ReusesParentIndex(t *testing.T) {
 	}
 }
 
+func TestIndexerCache_GetOrCreate_RefusesUnindexableRoot(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", tmpDir)
+
+	projectDir := filepath.Join(tmpDir, "project")
+	if err := os.MkdirAll(projectDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A .lumenignore catch-all marks the directory un-indexable — the same
+	// signal IsRootUnindexable uses for home and system roots, but portable to
+	// a temp dir so the test does not depend on the machine's real $HOME.
+	if err := os.WriteFile(filepath.Join(projectDir, ".lumenignore"), []byte("**\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ic := &indexerCache{
+		embedder: &stubEmbedder{},
+		cfg:      newTestConfigService(t, 512),
+		log:      discardLog,
+	}
+
+	_, root, _, err := ic.getOrCreate(projectDir, "")
+	if !errors.Is(err, errRootUnindexable) {
+		t.Fatalf("expected errRootUnindexable for catch-all .lumenignore root, got: %v", err)
+	}
+	if root != projectDir {
+		t.Errorf("expected effectiveRoot=%s in error path, got %s", projectDir, root)
+	}
+
+	// A refused root must not be cached, so the guard fires on every call.
+	ic.mu.RLock()
+	_, cached := ic.cache[projectDir]
+	ic.mu.RUnlock()
+	if cached {
+		t.Error("refused root should not be cached")
+	}
+}
+
 func TestIndexerCache_GetOrCreate_FastPathEffectiveRoot(t *testing.T) {
 	// Regression: the fast path (second call to same path) must return the
 	// correct effectiveRoot (the parent), not the requested subdirectory path.

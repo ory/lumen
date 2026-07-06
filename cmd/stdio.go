@@ -159,6 +159,14 @@ var (
 	}
 )
 
+// errRootUnindexable is returned by getOrCreate when the resolved index root is
+// one Lumen must never index — the user's home directory, a filesystem/system
+// root, or a directory whose .lumenignore declares everything ignored (see
+// merkle.IsRootUnindexable). Handlers detect it with errors.Is and degrade
+// gracefully (a no-results answer steering to grep) instead of surfacing a tool
+// error that looks like a malfunction.
+var errRootUnindexable = errors.New("root is not indexable")
+
 type cacheEntry struct {
 	idx           *index.Indexer
 	effectiveRoot string
@@ -524,6 +532,17 @@ func (ic *indexerCache) getOrCreate(projectPath string, preferredRoot string, mo
 		effectiveRoot = ic.findEffectiveRoot(projectPath, modelName)
 	}
 
+	// Refuse roots that should never be indexed: the user's home directory,
+	// filesystem/system roots, or a directory whose .lumenignore declares
+	// everything ignored. Without this the indexer walks a huge, machine-managed
+	// tree — on Windows that means crawling %USERPROFILE%\AppData and choking on
+	// files other processes hold open. The CLI (cmd/index.go) already guards
+	// here; this mirrors it on the MCP path. Returning before any cacheSet keeps
+	// refused roots out of the cache so the guard is consulted on every call.
+	if unindexable, reason := merkle.IsRootUnindexable(effectiveRoot); unindexable {
+		return nil, effectiveRoot, "", fmt.Errorf("%w: %s (%s)", errRootUnindexable, effectiveRoot, reason)
+	}
+
 	// If a parent index is already cached, alias and return.
 	// Guard: only reuse the cached entry if it is the actual owner of effectiveRoot
 	// (entry.effectiveRoot == effectiveRoot). If the cache holds a guest-alias entry
@@ -612,6 +631,16 @@ func (ic *indexerCache) handleSemanticSearch(ctx context.Context, req *mcp.CallT
 	modelName := ic.currentModel()
 	idx, effectiveRoot, seedWarning, err := ic.getOrCreate(input.Path, input.Cwd, modelName)
 	if err != nil {
+		if errors.Is(err, errRootUnindexable) {
+			// Not a project root Lumen indexes (home/system root, or ignored by
+			// a .lumenignore catch-all). Return an empty, informative result that
+			// steers the caller to grep rather than an error that reads as a
+			// broken tool.
+			text := fmt.Sprintf("No results: %v. Lumen does not index home or system roots — use grep/glob/find here.", err)
+			return &mcp.CallToolResult{
+				Content: []mcp.Content{&mcp.TextContent{Text: text}},
+			}, nil, nil
+		}
 		return nil, nil, fmt.Errorf("get indexer: %w", err)
 	}
 
@@ -1082,6 +1111,11 @@ func (ic *indexerCache) handleIndexStatus(_ context.Context, _ *mcp.CallToolRequ
 	modelName := ic.currentModel()
 	idx, effectiveRoot, _, err := ic.getOrCreate(input.Path, input.Cwd, modelName)
 	if err != nil {
+		if errors.Is(err, errRootUnindexable) {
+			return &mcp.CallToolResult{
+				Content: []mcp.Content{&mcp.TextContent{Text: fmt.Sprintf("Not indexable: %v", err)}},
+			}, nil, nil
+		}
 		return nil, nil, fmt.Errorf("get indexer: %w", err)
 	}
 
