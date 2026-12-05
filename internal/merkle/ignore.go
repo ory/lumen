@@ -339,9 +339,10 @@ func resolvePath(dir string) string {
 //
 // Two checks combine:
 //
-//  1. Hardcoded refusal list — filesystem roots ($HOME, /, /Users, /tmp,
-//     /var, /etc, /usr, /Applications, /Library and macOS /private/* twins)
-//     that should never be project roots regardless of user config.
+//  1. Hardcoded refusal list — filesystem roots ($HOME, the OS temp dir,
+//     /, /Users, /tmp, /var, /etc, /usr, /Applications, /Library and macOS
+//     /private/* twins) that should never be project roots regardless of
+//     user config.
 //  2. .lumenignore probe — if dir/.lumenignore contains patterns broad
 //     enough to match every file (e.g. "**", "**/*", "*"), the user has
 //     declared the directory un-indexable at its boundary.
@@ -366,6 +367,20 @@ func IsRootUnindexable(dir string) (bool, string) {
 		if homeClean == clean || homeClean == resolved || homeResolved == clean || homeResolved == resolved {
 			return true, "user home directory"
 		}
+	}
+	// Refuse the OS temporary directory itself (os.TempDir(): %TEMP% on
+	// Windows, $TMPDIR or /tmp on Unix). Temp roots hold machine-managed,
+	// constantly-churning content, so indexing one produces an index that is
+	// stale the moment it is written and re-triggers a full merkle walk on
+	// every session. This is computed at lookup time — like $HOME above —
+	// because the path is user- and platform-specific. Only the root itself is
+	// refused, never descendants: t.TempDir() and deliberate scratch checkouts
+	// under temp stay indexable. On Linux this is usually a no-op since "/tmp"
+	// is already in refusedRoots.
+	tmpClean := filepath.Clean(os.TempDir())
+	tmpResolved := resolvePath(os.TempDir())
+	if tmpClean == clean || tmpClean == resolved || tmpResolved == clean || tmpResolved == resolved {
+		return true, "temporary directory"
 	}
 
 	gi, err := ignore.CompileIgnoreFile(filepath.Join(dir, ".lumenignore"))

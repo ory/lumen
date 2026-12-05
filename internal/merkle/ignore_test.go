@@ -210,6 +210,36 @@ func TestIsRootUnindexable(t *testing.T) {
 		}
 	})
 
+	t.Run("os temp dir is refused", func(t *testing.T) {
+		// The OS temp root (%TEMP% on Windows, $TMPDIR or /tmp on Unix) holds
+		// churning, machine-managed content and must never be an index root.
+		// On Windows this is the real regression fixed here: os.TempDir()
+		// resolves to C:\Users\<u>\AppData\Local\Temp, which the exact-match
+		// refusal list never covered, so Lumen would index the entire temp
+		// tree every session. On Linux os.TempDir() is usually "/tmp", already
+		// covered by refusedRoots — its reason is "hardcoded system root", so
+		// accept either refusal reason.
+		tmp := os.TempDir()
+		got, reason := IsRootUnindexable(tmp)
+		if !got {
+			t.Errorf("expected %q (os temp dir) to be refused as an index root", tmp)
+		}
+		if reason != "temporary directory" && reason != "hardcoded system root" {
+			t.Errorf("reason for %q = %q, want %q or %q", tmp, reason,
+				"temporary directory", "hardcoded system root")
+		}
+	})
+
+	t.Run("descendant of temp dir stays indexable", func(t *testing.T) {
+		// Only the temp root itself is refused, never descendants: t.TempDir()
+		// lives under os.TempDir(), and deliberate scratch checkouts there must
+		// remain indexable. Guards against an over-broad prefix refusal.
+		dir := t.TempDir()
+		if got, reason := IsRootUnindexable(dir); got {
+			t.Errorf("expected temp descendant %q to be indexable, refused as %q", dir, reason)
+		}
+	})
+
 	t.Run("hardcoded refusal does not falsely flag siblings of home", func(t *testing.T) {
 		// A directory that is NOT in the refusal list and has no .lumenignore
 		// must still be indexable. Use the test's tempdir which is outside any
