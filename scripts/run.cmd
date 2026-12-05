@@ -1,14 +1,22 @@
 @echo off
 setlocal enabledelayedexpansion
 
-:: Determine plugin root: prefer an agent-set env var, then fall back to the
-:: repository layout so the same launcher works across supported hosts.
+:: Determine the package root from the host-specific variables before falling
+:: back to the script location. Codex also injects a writable PLUGIN_DATA.
 if defined CLAUDE_PLUGIN_ROOT (
-  set "PLUGIN_ROOT=%CLAUDE_PLUGIN_ROOT%"
+  set "PACKAGE_ROOT=%CLAUDE_PLUGIN_ROOT%"
 ) else if defined CURSOR_PLUGIN_ROOT (
-  set "PLUGIN_ROOT=%CURSOR_PLUGIN_ROOT%"
+  set "PACKAGE_ROOT=%CURSOR_PLUGIN_ROOT%"
+) else if defined PLUGIN_ROOT (
+  set "PACKAGE_ROOT=%PLUGIN_ROOT%"
 ) else (
-  set "PLUGIN_ROOT=%~dp0.."
+  set "PACKAGE_ROOT=%~dp0.."
+)
+
+if defined PLUGIN_DATA (
+  set "BINARY_ROOT=%PLUGIN_DATA%"
+) else (
+  set "BINARY_ROOT=%PACKAGE_ROOT%"
 )
 
 :: Architecture detection
@@ -19,20 +27,41 @@ if "%PROCESSOR_ARCHITECTURE%"=="ARM64" set "ARCH=arm64"
 if not defined LUMEN_BACKEND set "LUMEN_BACKEND=ollama"
 if not defined LUMEN_EMBED_MODEL set "LUMEN_EMBED_MODEL=ordis/jina-embeddings-v2-base-code"
 
-:: Binary path
-set "BINARY=%PLUGIN_ROOT%\bin\lumen-windows-%ARCH%.exe"
+:: Prefer a local development build or bundled binary. Downloads go to the
+:: host-provided writable data directory when one exists.
+set "BINARY="
+if exist "%PACKAGE_ROOT%\bin\lumen.exe" set "BINARY=%PACKAGE_ROOT%\bin\lumen.exe"
+if not defined BINARY if exist "%PACKAGE_ROOT%\bin\lumen-windows-%ARCH%.exe" set "BINARY=%PACKAGE_ROOT%\bin\lumen-windows-%ARCH%.exe"
+if not defined BINARY if exist "%BINARY_ROOT%\bin\lumen-windows-%ARCH%.exe" set "BINARY=%BINARY_ROOT%\bin\lumen-windows-%ARCH%.exe"
+
+:: Releases ship Windows amd64 only. Prefer a native ARM64 build above,
+:: then reuse or download the amd64 executable for Windows emulation.
+if not defined BINARY if "%ARCH%"=="arm64" (
+  set "ARCH=amd64"
+  if exist "%PACKAGE_ROOT%\bin\lumen-windows-amd64.exe" set "BINARY=%PACKAGE_ROOT%\bin\lumen-windows-amd64.exe"
+  if not defined BINARY if exist "%BINARY_ROOT%\bin\lumen-windows-amd64.exe" set "BINARY=%BINARY_ROOT%\bin\lumen-windows-amd64.exe"
+)
 
 :: Download on first run if binary is missing
-if not exist "%BINARY%" (
+if not defined BINARY (
+  set "BINARY=%BINARY_ROOT%\bin\lumen-windows-%ARCH%.exe"
   set "REPO=ory/lumen"
 
-  :: Always use the version pinned in the manifest — keeps plugin and binary in sync
-  set "MANIFEST=%PLUGIN_ROOT%\.release-please-manifest.json"
-  if not exist "!MANIFEST!" (
-    echo Error: .release-please-manifest.json not found in %PLUGIN_ROOT% >&2
+  :: The repository launcher reads release-please metadata. The isolated Codex
+  :: package carries the same version in its native plugin manifest.
+  set "RELEASE_MANIFEST=%PACKAGE_ROOT%\.release-please-manifest.json"
+  set "PLUGIN_MANIFEST=%PACKAGE_ROOT%\.codex-plugin\plugin.json"
+  if exist "!RELEASE_MANIFEST!" (
+    set "MANIFEST=!RELEASE_MANIFEST!"
+    set "VERSION_FIELD=\"[.]\""
+  ) else if exist "!PLUGIN_MANIFEST!" (
+    set "MANIFEST=!PLUGIN_MANIFEST!"
+    set "VERSION_FIELD=\"version\""
+  ) else (
+    echo Error: no release or plugin manifest found in %PACKAGE_ROOT% >&2
     exit /b 1
   )
-  for /f "tokens=*" %%i in ('findstr /r "\"[.]\"" "!MANIFEST!"') do (
+  for /f "tokens=*" %%i in ('findstr /r "!VERSION_FIELD!" "!MANIFEST!"') do (
     for /f "tokens=2 delims=:" %%j in ("%%i") do (
       set "VERSION=v%%~j"
       set "VERSION=!VERSION: =!"
@@ -50,9 +79,9 @@ if not exist "%BINARY%" (
   set "URL=https://github.com/!REPO!/releases/download/!VERSION!/!ASSET!"
 
   echo Downloading lumen !VERSION! for windows/!ARCH!... >&2
-  if not exist "%PLUGIN_ROOT%\bin" mkdir "%PLUGIN_ROOT%\bin"
+  if not exist "%BINARY_ROOT%\bin" mkdir "%BINARY_ROOT%\bin"
 
-  call curl -sfL --max-time 300 --retry 3 --retry-delay 2 "!URL!" -o "%BINARY%"
+  call curl -sfL --max-time 300 --retry 3 --retry-delay 2 "!URL!" -o "!BINARY!"
   if errorlevel 1 (
     :: Fallback: manifest version not released yet — resolve latest from GitHub API
     echo Version !VERSION! not found, resolving latest release... >&2
@@ -88,14 +117,14 @@ if not exist "%BINARY%" (
     set "ASSET=lumen-!VERSION:~1!-windows-!ARCH!.exe"
     set "URL=https://github.com/!REPO!/releases/download/!VERSION!/!ASSET!"
 
-    call curl -sfL --max-time 300 --retry 3 --retry-delay 2 "!URL!" -o "%BINARY%"
+    call curl -sfL --max-time 300 --retry 3 --retry-delay 2 "!URL!" -o "!BINARY!"
     if errorlevel 1 (
       echo Error: fallback download also failed >&2
       exit /b 1
     )
   )
 
-  echo Installed lumen to %BINARY% >&2
+  echo Installed lumen to !BINARY! >&2
 )
 
 "%BINARY%" %*

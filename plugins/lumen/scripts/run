@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Determine the package root from the host-specific variables before falling
+# back to the script location. Codex Agent Plugins inject PLUGIN_ROOT and a
+# separate writable PLUGIN_DATA directory.
+PACKAGE_ROOT="${CLAUDE_PLUGIN_ROOT:-${CURSOR_PLUGIN_ROOT:-${PLUGIN_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}}}"
+BINARY_ROOT="${PLUGIN_DATA:-${PACKAGE_ROOT}}"
+
+# Platform detection
+OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+ARCH="$(uname -m)"
+case "$ARCH" in
+  x86_64)  ARCH="amd64" ;;
+  aarch64) ARCH="arm64" ;;
+esac
+
+# Git Bash, MSYS2 and Cygwin include the Windows build in uname -s.
+EXT=""
+case "$OS" in
+  mingw*|msys*|cygwin*|windows*) OS=windows; EXT=.exe ;;
+esac
+
+# Find binary: check bin/ first, then goreleaser dist/ output, then download
+BINARY=""
+for candidate in \
+  "${PACKAGE_ROOT}/bin/lumen" \
+  "${PACKAGE_ROOT}/bin/lumen${EXT}" \
+  "${PACKAGE_ROOT}/bin/lumen-${OS}-${ARCH}${EXT}" \
+  "${BINARY_ROOT}/bin/lumen-${OS}-${ARCH}${EXT}"; do
+  if [ -x "$candidate" ]; then
+    BINARY="$candidate"
+    break
+  fi
+done
+
+# Releases ship Windows amd64 only. Prefer native ARM64 builds above,
+# then reuse an amd64 binary under emulation or download the published asset.
+if [ -z "$BINARY" ] && [ "$OS" = windows ] && [ "$ARCH" = arm64 ]; then
+  ARCH=amd64
+  for candidate in "${PACKAGE_ROOT}/bin/lumen-windows-amd64.exe" "${BINARY_ROOT}/bin/lumen-windows-amd64.exe"; do
+    if [ -x "$candidate" ]; then BINARY="$candidate"; break; fi
+  done
+fi
+
+# Download on first run if no binary found
+if [ -z "$BINARY" ]; then
+  BINARY="${BINARY_ROOT}/bin/lumen-${OS}-${ARCH}${EXT}"
+
+  REPO="ory/lumen"
+
+  # The repository launcher reads release-please metadata. The isolated Codex
+  # package carries the same version in its native plugin manifest.
+  RELEASE_MANIFEST="${PACKAGE_ROOT}/.release-please-manifest.json"
+  PLUGIN_MANIFEST="${PACKAGE_ROOT}/.codex-plugin/plugin.json"
+  if [ -f "$RELEASE_MANIFEST" ]; then
+    MANIFEST="$RELEASE_MANIFEST"
+    VERSION="v$(grep '"[.]"' "$MANIFEST" | sed 's/.*"[^"]*"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/')"
+  elif [ -f "$PLUGIN_MANIFEST" ]; then
+    MANIFEST="$PLUGIN_MANIFEST"
+    VERSION="v$(grep '"version"' "$MANIFEST" | sed 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/')"
+  else
+    echo "Error: no release or plugin manifest found in ${PACKAGE_ROOT}" >&2
+    exit 1
+  fi
+  if [ -z "$VERSION" ] || [ "$VERSION" = "v" ]; then
+    echo "Error: could not read version from ${MANIFEST}" >&2
+    exit 1
+  fi
+
+  ASSET="lumen-${VERSION#v}-${OS}-${ARCH}${EXT}"
+  URL="https://github.com/${REPO}/releases/download/${VERSION}/${ASSET}"
+
+  echo "Downloading lumen ${VERSION} for ${OS}/${ARCH}..." >&2
+  mkdir -p "$(dirname "$BINARY")"
+
+  if ! curl -fL --progress-bar --max-time 300 --retry 3 --retry-delay 2 "$URL" -o "$BINARY"; then
+    # Fallback: manifest version not released yet — resolve latest from GitHub API
+    echo "Version ${VERSION} not found, resolving latest release..." >&2
+
+    AUTH_ARGS=()
+    if [ -n "${GITHUB_TOKEN:-}" ]; then
+      AUTH_ARGS=(-H "Authorization: token $GITHUB_TOKEN")
+    fi
+
+    LATEST_TAG=$(curl -sfL "${AUTH_ARGS[@]}" \
+      --max-time 30 --retry 2 --retry-delay 2 \
+      "https://api.github.com/repos/${REPO}/releases/latest" \
+      | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+
+    if [ -z "$LATEST_TAG" ] || ! echo "$LATEST_TAG" | grep -qE '^v[0-9]'; then
+      echo "Error: could not resolve latest release from GitHub API" >&2
+      exit 1
+    fi
+
+    echo "Falling back to ${LATEST_TAG}..." >&2
+    VERSION="$LATEST_TAG"
+    ASSET="lumen-${VERSION#v}-${OS}-${ARCH}${EXT}"
+    URL="https://github.com/${REPO}/releases/download/${VERSION}/${ASSET}"
+
+    curl -fL --progress-bar --max-time 300 --retry 3 --retry-delay 2 "$URL" -o "$BINARY"
+  fi
+
+  chmod +x "$BINARY"
+  echo "Installed lumen to ${BINARY}" >&2
+fi
+
+exec "$BINARY" "$@"

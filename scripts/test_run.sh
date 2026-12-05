@@ -113,7 +113,7 @@ BIN_DIR="${TMP_DIR}/bin"
 mkdir -p "$BIN_DIR"
 
 # Simulate: only downloaded binary present → should pick lumen-os-arch
-touch "${BIN_DIR}/lumen-linux-amd64"
+printf '#!/usr/bin/env bash\nexit 0\n' > "${BIN_DIR}/lumen-linux-amd64"
 chmod +x "${BIN_DIR}/lumen-linux-amd64"
 
 FOUND=""
@@ -124,7 +124,7 @@ assert_eq "picks lumen-linux-amd64 when lumen absent" \
   "${BIN_DIR}/lumen-linux-amd64" "$FOUND"
 
 # Simulate: both present → local dev build wins
-touch "${BIN_DIR}/lumen"
+printf '#!/usr/bin/env bash\nexit 0\n' > "${BIN_DIR}/lumen"
 chmod +x "${BIN_DIR}/lumen"
 
 FOUND=""
@@ -148,6 +148,13 @@ resolved_version_from_manifest() {
   echo "$ver"
 }
 
+resolved_version_from_plugin_manifest() {
+  local manifest="$1"
+  local ver
+  ver="v$(grep '"version"' "$manifest" | sed 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/')"
+  echo "$ver"
+}
+
 assert_eq "manifest version resolution" \
   "v1.2.3" \
   "$(resolved_version_from_manifest "$MANIFEST")"
@@ -156,6 +163,12 @@ assert_eq "pre-release version preserved" \
   "v0.0.1-alpha.4" \
   "$(printf '{\n  ".": "0.0.1-alpha.4"\n}\n' | grep '"[.]"' | sed 's/.*"[^"]*"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/v\1/')"
 
+PLUGIN_MANIFEST="${TMP_MANIFEST_DIR}/plugin.json"
+printf '{\n  "name": "lumen",\n  "version": "4.5.6"\n}\n' > "$PLUGIN_MANIFEST"
+assert_eq "native plugin manifest version resolution" \
+  "v4.5.6" \
+  "$(resolved_version_from_plugin_manifest "$PLUGIN_MANIFEST")"
+
 echo ""
 echo "=== stdio download-on-first-run integration test ==="
 
@@ -163,21 +176,32 @@ echo "=== stdio download-on-first-run integration test ==="
 # is present (first install). curl is stubbed in PATH — no real network calls.
 (
   _SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-  _TMPROOT="$(mktemp -d)"
+  _PLUGIN_ROOT="$(mktemp -d)"
+  _PLUGIN_DATA="$(mktemp -d)"
   _FAKE_CURL_DIR="$(mktemp -d)"
-  trap 'rm -rf "$_TMPROOT" "$_FAKE_CURL_DIR"' EXIT
+  trap 'rm -rf "$_PLUGIN_ROOT" "$_PLUGIN_DATA" "$_FAKE_CURL_DIR"' EXIT
 
-  OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
-  ARCH_RAW="$(uname -m)"
-  case "$ARCH_RAW" in x86_64) ARCH="amd64" ;; aarch64) ARCH="arm64" ;; *) ARCH="$ARCH_RAW" ;; esac
-  _EXPECTED_BINARY="${_TMPROOT}/bin/lumen-${OS}-${ARCH}"
+  # Use a Windows ARM64 uname on every CI runner. The release is amd64-only.
+  cat > "${_FAKE_CURL_DIR}/uname" <<'UNAME'
+#!/usr/bin/env bash
+case "$1" in
+  -s) echo MINGW64_NT-10.0-ARM64 ;;
+  -m) echo aarch64 ;;
+esac
+UNAME
+  chmod +x "${_FAKE_CURL_DIR}/uname"
+  _EXPECTED_BINARY="${_PLUGIN_DATA}/bin/lumen-windows-amd64.exe"
 
-  printf '{\n  ".": "0.0.1"\n}\n' > "${_TMPROOT}/.release-please-manifest.json"
-  mkdir -p "${_TMPROOT}/bin"
+  mkdir -p "${_PLUGIN_ROOT}/.codex-plugin"
+  printf '{\n  "name": "lumen",\n  "version": "0.0.1"\n}\n' > "${_PLUGIN_ROOT}/.codex-plugin/plugin.json"
 
-  # Stub curl: write a minimal executable to the -o destination and succeed
+  # Accept only the published Windows asset URL for the pinned version.
   cat > "${_FAKE_CURL_DIR}/curl" <<'FAKECURL'
 #!/usr/bin/env bash
+case " $* " in
+  *" https://github.com/ory/lumen/releases/download/v0.0.1/lumen-0.0.1-windows-amd64.exe "*) ;;
+  *) exit 22 ;;
+esac
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) mkdir -p "$(dirname "$2")"; printf '#!/usr/bin/env bash\nexit 0\n' > "$2"; chmod +x "$2"; shift 2 ;;
@@ -189,7 +213,8 @@ FAKECURL
   chmod +x "${_FAKE_CURL_DIR}/curl"
 
   EXIT_CODE=0
-  CLAUDE_PLUGIN_ROOT="${_TMPROOT}" PATH="${_FAKE_CURL_DIR}:${PATH}" \
+  PLUGIN_ROOT="${_PLUGIN_ROOT}" PLUGIN_DATA="${_PLUGIN_DATA}" \
+    PATH="${_FAKE_CURL_DIR}:${PATH}" \
     bash "${_SCRIPT_DIR}/run" stdio >/dev/null 2>&1 || EXIT_CODE=$?
 
   if [ "$EXIT_CODE" -ne 0 ]; then
@@ -200,7 +225,7 @@ FAKECURL
     echo "  FAIL: run stdio should have downloaded binary to ${_EXPECTED_BINARY}"
     exit 1
   fi
-  echo "  PASS: run stdio downloads binary and execs it on first install"
+  echo "  PASS: Codex plugin manifest resolves and download uses PLUGIN_DATA"
 ) && PASS=$((PASS + 1)) || FAIL=$((FAIL + 1))
 
 echo ""
@@ -310,7 +335,10 @@ echo "=== stdio first-install MCP handshake test ==="
     aarch64) _ARCH="arm64" ;;
     *)       _ARCH="$_ARCH_RAW" ;;
   esac
-  _EXPECTED_BINARY="${_TMPROOT}/bin/lumen-${_OS}-${_ARCH}"
+  case "$_OS" in
+    mingw*|msys*|cygwin*|windows*) _EXPECTED_BINARY="${_TMPROOT}/bin/lumen-windows-amd64.exe" ;;
+    *) _EXPECTED_BINARY="${_TMPROOT}/bin/lumen-${_OS}-${_ARCH}" ;;
+  esac
 
   _MOCK_BIN="${_MOCK_BIN_DIR}/mock_lumen"
   if ! (cd "${_REPO_ROOT}" && CGO_ENABLED=0 go build -o "${_MOCK_BIN}" ./scripts/testdata/mock_mcp_server) >"${_TMPROOT}/mock_build.log" 2>&1; then

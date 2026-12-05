@@ -21,15 +21,33 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
-	sqlite_vec "github.com/asg017/sqlite-vec-go-bindings/cgo"
 	_ "github.com/mattn/go-sqlite3" // register sqlite3 driver
 
 	"github.com/ory/lumen/internal/chunker"
+	sqlite_vec "github.com/ory/lumen/internal/sqlitevec"
 )
 
+const (
+	// MetaLastAccessedAt is the project_meta key holding the RFC3339 UTC timestamp
+	// of the last time this index was opened. `lumen clean` reads it to decide
+	// whether an index is still in use.
+	MetaLastAccessedAt = "last_accessed_at"
+
+	// MetaLastIndexError records the most recent failed indexing attempt. It is
+	// cleared only after indexWithTree completes successfully.
+	MetaLastIndexError = "last_index_error"
+)
+
+// accessStampBusyTimeoutMS bounds how long opening a store waits for the write
+// lock to record its access time before giving up on the stamp.
+const accessStampBusyTimeoutMS = 250
+
 func init() {
-	sqlite_vec.Auto()
+	if err := sqlite_vec.Auto(); err != nil {
+		panic(err)
+	}
 }
 
 // IsCorruptionErr reports whether err indicates SQLite database corruption.
@@ -64,16 +82,27 @@ type SearchResult struct {
 
 // StoreStats holds aggregate statistics about the store contents.
 type StoreStats struct { //nolint:revive // StoreStats is intentionally named to avoid ambiguity at call sites
-	TotalFiles  int
-	TotalChunks int
+	TotalFiles       int
+	TotalChunks      int
+	UniqueVectors    int
+	SharedReferences int
+	DatabaseBytes    int64
+	ReclaimableBytes int64
+	VectorStorage    string
 }
 
 // Store manages SQLite + sqlite-vec storage for code chunks and their
-// embedding vectors.
+// embedding vectors. A shared Store's selected project is mutable; callers
+// must serialize UseProject with all operations that depend on that selection.
 type Store struct {
-	db         *sql.DB
-	readDB     *sql.DB // separate read-only connection; nil for :memory: databases
-	dimensions int
+	db            *sql.DB
+	readDB        *sql.DB // separate read-only connection; nil for :memory: databases
+	dimensions    int
+	shared        bool
+	vectorStorage string
+	projectPath   string
+	projectID     int64
+	dsn           string
 }
 
 // New opens (or creates) a SQLite database at dsn, enables WAL mode and
@@ -90,7 +119,83 @@ func New(dsn string, dimensions int) (*Store, error) {
 		deleteDBFiles(dsn)
 		s, err = openStore(dsn, dimensions)
 	}
-	return s, err
+	if err != nil {
+		return s, err
+	}
+	if s.shared && s.projectID == 0 {
+		if err := s.UseProject(""); err != nil {
+			_ = s.Close()
+			return nil, err
+		}
+	}
+	if s.shared {
+		s.stampSharedAccess()
+	} else {
+		s.stampAccess(dsn)
+	}
+	return s, nil
+}
+
+// NewCollection opens a repository-scoped shared collection and selects the
+// project membership identified by projectPath. vectorStorage must be int8 or
+// float32. Multiple Store instances may safely select different worktrees in
+// the same database. If schema setup detects corruption, on-disk database and
+// sidecar files are removed and creation is retried once. During lazy
+// migration, opening a legacy per-worktree database returns a non-shared Store;
+// callers that depend on project membership must check IsShared.
+func NewCollection(dsn string, dimensions int, vectorStorage, projectPath string) (*Store, error) {
+	if vectorStorage != "int8" && vectorStorage != "float32" {
+		return nil, fmt.Errorf("unsupported vector storage %q", vectorStorage)
+	}
+	s, err := openCollection(dsn, dimensions, vectorStorage)
+	if err != nil && IsCorruptionErr(err) && dsn != ":memory:" {
+		deleteDBFiles(dsn)
+		s, err = openCollection(dsn, dimensions, vectorStorage)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := s.UseProject(projectPath); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// stampAccess records the current time as this index's last access so
+// `lumen clean` can tell indexes that are still in use apart from abandoned
+// ones.
+//
+// The write runs on a throwaway connection with a short busy timeout instead of
+// the store's own connection: a concurrently running indexer holds the SQLite
+// write lock for the duration of every insert batch, and the sqlite3 driver does
+// not honour context cancellation while waiting out busy_timeout — so reusing
+// the store's 120s timeout would stall opening (and therefore search) for
+// minutes. Failing to stamp is harmless: the indexer stamps its own open, and
+// `clean` falls back to last_indexed_at.
+func (s *Store) stampAccess(dsn string) {
+	value := time.Now().UTC().Format(time.RFC3339)
+	if dsn == ":memory:" {
+		// Nothing else can hold the lock on a private in-memory database, and a
+		// second connection would open a different one.
+		_ = s.SetMeta(MetaLastAccessedAt, value)
+		return
+	}
+
+	db, err := sql.Open("sqlite3", dsn)
+	if err != nil {
+		return
+	}
+	defer func() { _ = db.Close() }()
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(fmt.Sprintf("PRAGMA busy_timeout=%d", accessStampBusyTimeoutMS)); err != nil {
+		return
+	}
+	_, _ = db.Exec(
+		`INSERT INTO project_meta (key, value) VALUES (?, ?)
+		 ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		MetaLastAccessedAt, value,
+	)
 }
 
 func openStore(dsn string, dimensions int) (*Store, error) {
@@ -114,6 +219,23 @@ func openStore(dsn string, dimensions int) (*Store, error) {
 			_ = db.Close()
 			return nil, fmt.Errorf("exec %q: %w", p, err)
 		}
+	}
+	// A low-level caller may open a database already upgraded to the shared
+	// schema (for example metadata tooling during a rolling upgrade). Return a
+	// shared view instead of attempting to overlay the legacy tables.
+	shared, err := checkTableExists(db, "collection_meta")
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("check collection_meta table: %w", err)
+	}
+	if shared {
+		var storage string
+		if err := db.QueryRow(`SELECT value FROM collection_meta WHERE key = 'vector_storage'`).Scan(&storage); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("read vector_storage: %w", err)
+		}
+		_ = db.Close()
+		return openCollection(dsn, dimensions, storage)
 	}
 
 	if err := createSchema(db, dimensions); err != nil {
@@ -296,38 +418,35 @@ func resetAndRecreateVecTable(db *sql.DB, dimensions int) error {
 }
 
 // ReadMetaAt opens the SQLite database at dbPath read-only and returns the
-// project_meta value for key, or "" if the key is missing. It is safe to call
-// on databases created by older binaries with a different schema version; the
-// function performs no migrations and holds no write lock. Returns an error
-// only when the file cannot be opened (missing file, permission denied) or
-// when the project_meta table is missing (the file is not a lumen index).
-func ReadMetaAt(dbPath, key string) (string, error) {
+// project_meta values for keys in a single open. Missing keys are absent from
+// the returned map. It is safe to call on databases created by older binaries
+// with a different schema version; the function performs no migrations, holds
+// no write lock, and — unlike New — does not count as an index access, so
+// scanning metadata never keeps an abandoned index alive. Returns an error only
+// when the file cannot be opened (missing file, permission denied) or when the
+// project_meta table is missing (the file is not a lumen index).
+func ReadMetaAt(dbPath string, keys ...string) (map[string]string, error) {
 	if _, err := os.Stat(dbPath); err != nil {
-		return "", fmt.Errorf("stat %s: %w", dbPath, err)
+		return nil, fmt.Errorf("stat %s: %w", dbPath, err)
 	}
 	db, err := sql.Open("sqlite3", dbPath)
 	if err != nil {
-		return "", fmt.Errorf("open %s: %w", dbPath, err)
+		return nil, fmt.Errorf("open %s: %w", dbPath, err)
 	}
 	defer func() { _ = db.Close() }()
 	db.SetMaxOpenConns(1)
 	if _, err := db.Exec("PRAGMA query_only=ON"); err != nil {
-		return "", fmt.Errorf("set query_only: %w", err)
+		return nil, fmt.Errorf("set query_only: %w", err)
 	}
 
-	var val string
-	err = db.QueryRow("SELECT value FROM project_meta WHERE key = ?", key).Scan(&val)
-	if err == sql.ErrNoRows {
-		return "", nil
-	}
-	if err != nil {
-		return "", fmt.Errorf("query project_meta: %w", err)
-	}
-	return val, nil
+	return queryMeta(db, keys)
 }
 
 // SetMeta upserts a key-value pair in the project_meta table.
 func (s *Store) SetMeta(key, value string) error {
+	if s.shared {
+		return s.setProjectMeta(key, value)
+	}
 	_, err := s.db.Exec(
 		`INSERT INTO project_meta (key, value) VALUES (?, ?)
 		 ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
@@ -339,6 +458,9 @@ func (s *Store) SetMeta(key, value string) error {
 // GetMeta retrieves a value from the project_meta table by key.
 // It uses the read-only connection when available for concurrency with writes.
 func (s *Store) GetMeta(key string) (string, error) {
+	if s.shared {
+		return s.getProjectMeta(key)
+	}
 	var val string
 	err := s.reader().QueryRow("SELECT value FROM project_meta WHERE key = ?", key).Scan(&val)
 	if err != nil {
@@ -351,9 +473,20 @@ func (s *Store) GetMeta(key string) (string, error) {
 // Missing keys are absent from the returned map. Uses the read-only connection
 // when available for concurrency with writes.
 func (s *Store) GetMetaBatch(keys []string) (map[string]string, error) {
-	if len(keys) == 0 {
-		return map[string]string{}, nil
+	if s.shared {
+		return s.getProjectMetaBatch(keys)
 	}
+	return queryMeta(s.reader(), keys)
+}
+
+// queryMeta fetches keys from project_meta in a single query. Missing keys are
+// absent from the returned map.
+func queryMeta(db *sql.DB, keys []string) (map[string]string, error) {
+	result := make(map[string]string, len(keys))
+	if len(keys) == 0 {
+		return result, nil
+	}
+
 	placeholders := make([]string, len(keys))
 	args := make([]any, len(keys))
 	for i, k := range keys {
@@ -364,25 +497,30 @@ func (s *Store) GetMetaBatch(keys []string) (map[string]string, error) {
 		"SELECT key, value FROM project_meta WHERE key IN (%s)",
 		strings.Join(placeholders, ","),
 	)
-	rows, err := s.reader().Query(query, args...)
+	rows, err := db.Query(query, args...)
 	if err != nil {
-		return nil, fmt.Errorf("query meta batch: %w", err)
+		return nil, fmt.Errorf("query project_meta: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
 
-	result := make(map[string]string, len(keys))
 	for rows.Next() {
 		var k, v string
 		if err := rows.Scan(&k, &v); err != nil {
-			return nil, fmt.Errorf("scan meta: %w", err)
+			return nil, fmt.Errorf("scan project_meta: %w", err)
 		}
 		result[k] = v
 	}
-	return result, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("query project_meta: %w", err)
+	}
+	return result, nil
 }
 
 // UpsertFile inserts or updates a file path and its content hash.
 func (s *Store) UpsertFile(path, hash string) error {
+	if s.shared {
+		return s.upsertSharedFile(path, hash)
+	}
 	_, err := s.db.Exec(
 		`INSERT INTO files (path, hash) VALUES (?, ?)
 		 ON CONFLICT(path) DO UPDATE SET hash = excluded.hash`,
@@ -399,6 +537,9 @@ func (s *Store) UpsertFile(path, hash string) error {
 // would cause an error. The deduplication loop below handles within-batch
 // duplicates only.
 func (s *Store) InsertChunks(chunks []chunker.Chunk, vectors [][]float32) error {
+	if s.shared {
+		return s.insertSharedChunks(chunks, vectors)
+	}
 	if len(chunks) != len(vectors) {
 		return fmt.Errorf("chunks and vectors length mismatch: %d vs %d", len(chunks), len(vectors))
 	}
@@ -473,6 +614,9 @@ func insertChunkAndVector(chunkStmt, vecStmt interface {
 // DeleteFileChunks removes all chunks (and their vectors) associated with the
 // given file path, then removes the file record itself.
 func (s *Store) DeleteFileChunks(filePath string) error {
+	if s.shared {
+		return s.removeProjectFile(filePath)
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("begin tx: %w", err)
@@ -514,6 +658,9 @@ func (s *Store) DeleteFileChunks(filePath string) error {
 // connection (e.g. during indexing). The provided context is used for
 // query cancellation.
 func (s *Store) Search(ctx context.Context, queryVec []float32, limit int, maxDistance float64, pathPrefix string) ([]SearchResult, error) {
+	if s.shared {
+		return s.searchShared(ctx, queryVec, limit, maxDistance, pathPrefix)
+	}
 	blob, err := sqlite_vec.SerializeFloat32(queryVec)
 	if err != nil {
 		return nil, fmt.Errorf("serialize query: %w", err)
@@ -572,6 +719,9 @@ func (s *Store) Search(ctx context.Context, queryVec []float32, limit int, maxDi
 
 // GetFileHashes returns a map of file path to content hash for all tracked files.
 func (s *Store) GetFileHashes() (map[string]string, error) {
+	if s.shared {
+		return s.projectFileHashes()
+	}
 	rows, err := s.db.Query("SELECT path, hash FROM files")
 	if err != nil {
 		return nil, fmt.Errorf("query files: %w", err)
@@ -592,6 +742,9 @@ func (s *Store) GetFileHashes() (map[string]string, error) {
 // Stats returns aggregate statistics about the store contents in one query.
 // Uses the read-only connection when available for concurrency with writes.
 func (s *Store) Stats() (StoreStats, error) {
+	if s.shared {
+		return s.sharedStats()
+	}
 	var stats StoreStats
 	err := s.reader().QueryRow(
 		`SELECT (SELECT count(*) FROM files), (SELECT count(*) FROM chunks)`,
@@ -604,6 +757,9 @@ func (s *Store) Stats() (StoreStats, error) {
 
 // TopSymbols returns the n most frequently occurring symbol names in the store.
 func (s *Store) TopSymbols(n int) ([]string, error) {
+	if s.shared {
+		return s.sharedTopSymbols(n)
+	}
 	rows, err := s.reader().Query(
 		"SELECT symbol FROM chunks GROUP BY symbol ORDER BY count(*) DESC LIMIT ?", n,
 	)
@@ -628,6 +784,9 @@ func (s *Store) TopSymbols(n int) ([]string, error) {
 // Uses the read-only connection when available for consistency with other
 // read methods (GetMeta, Stats, Search).
 func (s *Store) HasSentinelFiles() (bool, error) {
+	if s.shared {
+		return s.sharedHasSentinelFiles()
+	}
 	var exists bool
 	err := s.reader().QueryRow("SELECT EXISTS(SELECT 1 FROM files WHERE hash = '')").Scan(&exists)
 	return exists, err

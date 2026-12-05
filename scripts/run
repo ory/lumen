@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Determine plugin root: prefer an agent-set env var, then fall back to the
-# repository layout so the same launcher works for Claude, Codex, Cursor,
-# OpenCode, and direct local invocation.
-PLUGIN_ROOT="${CLAUDE_PLUGIN_ROOT:-${CURSOR_PLUGIN_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}}"
+# Determine the package root from the host-specific variables before falling
+# back to the script location. Codex Agent Plugins inject PLUGIN_ROOT and a
+# separate writable PLUGIN_DATA directory.
+PACKAGE_ROOT="${CLAUDE_PLUGIN_ROOT:-${CURSOR_PLUGIN_ROOT:-${PLUGIN_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}}}"
+BINARY_ROOT="${PLUGIN_DATA:-${PACKAGE_ROOT}}"
 
 # Platform detection
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
@@ -14,45 +15,60 @@ case "$ARCH" in
   aarch64) ARCH="arm64" ;;
 esac
 
-# Normalize Windows-flavored uname. Git Bash/MSYS2/Cygwin report uname -s as
-# mingw*/msys*/cygwin* (and embed the Windows build number), not "windows", and
-# their binaries carry a .exe suffix. Without this the loop below misses the
-# bundled bin/lumen-windows-amd64.exe and falls through to a doomed download.
+# Git Bash, MSYS2 and Cygwin include the Windows build in uname -s.
 EXT=""
 case "$OS" in
-  mingw*|msys*|cygwin*|windows*) OS="windows"; EXT=".exe" ;;
+  mingw*|msys*|cygwin*|windows*) OS=windows; EXT=.exe ;;
 esac
 
 # Find binary: check bin/ first, then goreleaser dist/ output, then download
 BINARY=""
 for candidate in \
-  "${PLUGIN_ROOT}/bin/lumen${EXT}" \
-  "${PLUGIN_ROOT}/bin/lumen-${OS}-${ARCH}${EXT}"; do
+  "${PACKAGE_ROOT}/bin/lumen" \
+  "${PACKAGE_ROOT}/bin/lumen${EXT}" \
+  "${PACKAGE_ROOT}/bin/lumen-${OS}-${ARCH}${EXT}" \
+  "${BINARY_ROOT}/bin/lumen-${OS}-${ARCH}${EXT}"; do
   if [ -x "$candidate" ]; then
     BINARY="$candidate"
     break
   fi
 done
 
+# Releases ship Windows amd64 only. Prefer native ARM64 builds above,
+# then reuse an amd64 binary under emulation or download the published asset.
+if [ -z "$BINARY" ] && [ "$OS" = windows ] && [ "$ARCH" = arm64 ]; then
+  ARCH=amd64
+  for candidate in "${PACKAGE_ROOT}/bin/lumen-windows-amd64.exe" "${BINARY_ROOT}/bin/lumen-windows-amd64.exe"; do
+    if [ -x "$candidate" ]; then BINARY="$candidate"; break; fi
+  done
+fi
+
 # Download on first run if no binary found
 if [ -z "$BINARY" ]; then
-  BINARY="${PLUGIN_ROOT}/bin/lumen-${OS}-${ARCH}${EXT}"
+  BINARY="${BINARY_ROOT}/bin/lumen-${OS}-${ARCH}${EXT}"
 
   REPO="ory/lumen"
 
-  # Always use the version pinned in the manifest — keeps plugin and binary in sync
-  MANIFEST="${PLUGIN_ROOT}/.release-please-manifest.json"
-  if [ ! -f "$MANIFEST" ]; then
-    echo "Error: .release-please-manifest.json not found in ${PLUGIN_ROOT}" >&2
+  # The repository launcher reads release-please metadata. The isolated Codex
+  # package carries the same version in its native plugin manifest.
+  RELEASE_MANIFEST="${PACKAGE_ROOT}/.release-please-manifest.json"
+  PLUGIN_MANIFEST="${PACKAGE_ROOT}/.codex-plugin/plugin.json"
+  if [ -f "$RELEASE_MANIFEST" ]; then
+    MANIFEST="$RELEASE_MANIFEST"
+    VERSION="v$(grep '"[.]"' "$MANIFEST" | sed 's/.*"[^"]*"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/')"
+  elif [ -f "$PLUGIN_MANIFEST" ]; then
+    MANIFEST="$PLUGIN_MANIFEST"
+    VERSION="v$(grep '"version"' "$MANIFEST" | sed 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/')"
+  else
+    echo "Error: no release or plugin manifest found in ${PACKAGE_ROOT}" >&2
     exit 1
   fi
-  VERSION="v$(grep '"[.]"' "$MANIFEST" | sed 's/.*"[^"]*"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/')"
   if [ -z "$VERSION" ] || [ "$VERSION" = "v" ]; then
     echo "Error: could not read version from ${MANIFEST}" >&2
     exit 1
   fi
 
-  ASSET="lumen-${VERSION#v}-${OS}-${ARCH}"
+  ASSET="lumen-${VERSION#v}-${OS}-${ARCH}${EXT}"
   URL="https://github.com/${REPO}/releases/download/${VERSION}/${ASSET}"
 
   echo "Downloading lumen ${VERSION} for ${OS}/${ARCH}..." >&2
@@ -79,7 +95,7 @@ if [ -z "$BINARY" ]; then
 
     echo "Falling back to ${LATEST_TAG}..." >&2
     VERSION="$LATEST_TAG"
-    ASSET="lumen-${VERSION#v}-${OS}-${ARCH}"
+    ASSET="lumen-${VERSION#v}-${OS}-${ARCH}${EXT}"
     URL="https://github.com/${REPO}/releases/download/${VERSION}/${ASSET}"
 
     curl -fL --progress-bar --max-time 300 --retry 3 --retry-delay 2 "$URL" -o "$BINARY"

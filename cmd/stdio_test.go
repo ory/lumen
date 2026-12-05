@@ -16,6 +16,8 @@ package cmd
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -44,6 +46,16 @@ var (
 	updateGolden = flag.Bool("update-golden", false, "update golden test files")
 	discardLog   = slog.New(slog.NewTextHandler(io.Discard, nil))
 )
+
+func TestIndexStatusOutputDeduplicationRateJSONTag(t *testing.T) {
+	data, err := json.Marshal(IndexStatusOutput{DeduplicationRate: 0.5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"deduplication_rate":0.5`) || strings.Contains(string(data), "deduplication_ratio") {
+		t.Fatalf("unexpected JSON: %s", data)
+	}
+}
 
 // assertGolden compares got against the golden file at path. If -update-golden
 // is set, it writes got to the golden file instead.
@@ -398,10 +410,10 @@ func TestIndexerCache_GetOrCreate_ModelChangeCreatesSeparateIndexer(t *testing.T
 		t.Fatalf("expected same effective root, got %q vs %q", rootA, rootB)
 	}
 
-	if _, err := os.Stat(config.DBPathForProject(rootA, "model-a")); err != nil {
+	if _, err := os.Stat(ic.dbPath(rootA, "model-a")); err != nil {
 		t.Fatalf("expected model-a DB to exist: %v", err)
 	}
-	if _, err := os.Stat(config.DBPathForProject(rootB, "model-b")); err != nil {
+	if _, err := os.Stat(ic.dbPath(rootB, "model-b")); err != nil {
 		t.Fatalf("expected model-b DB to exist: %v", err)
 	}
 
@@ -424,10 +436,8 @@ func TestHandleHealthCheck_UsesActiveFailoverServer(t *testing.T) {
 
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/":
-			_, _ = w.Write([]byte("ok"))
 		case r.Method == http.MethodGet && r.URL.Path == "/api/tags":
-			_, _ = w.Write([]byte(`{"models":[]}`))
+			_, _ = w.Write([]byte(`{"models":[{"name":"all-minilm"}]}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/api/embed":
 			_, _ = w.Write([]byte(`{"embeddings":[[0.1,0.2,0.3]]}`))
 		default:
@@ -471,6 +481,51 @@ servers:
 	text := mustTextResult(t, result)
 	if !strings.Contains(text, "Host: "+up.URL) {
 		t.Fatalf("expected health check to report active host %q, got: %s", up.URL, text)
+	}
+	if !strings.Contains(text, "Status: OK") {
+		t.Fatalf("expected health check to report ready model, got: %s", text)
+	}
+}
+
+func TestHandleHealthCheck_ModelMissingIsError(t *testing.T) {
+	for _, k := range []string{"LUMEN_BACKEND", "LUMEN_EMBED_MODEL", "LUMEN_EMBED_DIMS", "LUMEN_EMBED_CTX", "OLLAMA_HOST", "LM_STUDIO_HOST"} {
+		t.Setenv(k, "")
+	}
+
+	empty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/models" {
+			_, _ = w.Write([]byte(`{"data":[]}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer empty.Close()
+
+	cfgFile := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(cfgFile, []byte(fmt.Sprintf(`
+servers:
+  - backend: lmstudio
+    host: %s
+    model: missing-model
+    dims: 384
+`, empty.URL)), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	svc, err := config.NewConfigService(cfgFile)
+	if err != nil {
+		t.Fatalf("NewConfigService: %v", err)
+	}
+	ic := &indexerCache{embedder: embedder.NewFailoverEmbedder(svc), cfg: svc}
+	result, _, err := ic.handleHealthCheck(context.Background(), &mcp.CallToolRequest{}, HealthCheckInput{})
+	if err != nil {
+		t.Fatalf("handleHealthCheck: %v", err)
+	}
+	if !result.IsError {
+		t.Fatal("health_check must fail when the configured model is not loaded")
+	}
+	text := mustTextResult(t, result)
+	if !strings.Contains(text, "Status: ERROR") || !strings.Contains(text, "not loaded") {
+		t.Fatalf("unexpected health result: %s", text)
 	}
 }
 
@@ -555,7 +610,7 @@ func TestIndexerCache_GetOrCreate_PreferredRoot(t *testing.T) {
 			cfg:      newTestConfigService(t, 512),
 		}
 		// Pre-create the DB file at parentDir so the preferred root is adopted.
-		dbPath := config.DBPathForProject(parentDir, "stub")
+		dbPath := ic.dbPath(parentDir, "stub")
 		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -1109,7 +1164,7 @@ func TestEnsureIndexed_SkipsWhenLockHeld(t *testing.T) {
 		t.Fatalf("getOrCreate: %v", err)
 	}
 
-	dbPath := config.DBPathForProject(effectiveRoot, ic.embedder.ModelName())
+	dbPath := ic.dbPath(effectiveRoot, ic.embedder.ModelName())
 	lockPath := indexlock.LockPathForDB(dbPath)
 
 	// Ensure the lock file's parent directory exists (getOrCreate creates the DB
@@ -1222,8 +1277,10 @@ func TestGetOrCreate_PrePopulatesTTLFromRecentIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	t.Setenv("LUMEN_FRESHNESS_TTL", "30s")
+	cfg := newTestConfigService(t, 512)
 	// Build a real DB at the expected path and stamp it with a recent timestamp.
-	dbPath := config.DBPathForProject(projectDir, "stub")
+	dbPath := configuredDBPath(cfg, projectDir, "stub")
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -1231,10 +1288,9 @@ func TestGetOrCreate_PrePopulatesTTLFromRecentIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Setenv("LUMEN_FRESHNESS_TTL", "30s")
 	ic := &indexerCache{
 		embedder: &stubEmbedder{},
-		cfg:      newTestConfigService(t, 512),
+		cfg:      cfg,
 	}
 	idx, _, _, err := ic.getOrCreate(projectDir, "")
 	if err != nil {
@@ -1255,7 +1311,9 @@ func TestGetOrCreate_DoesNotPrePopulateTTLFromOldIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	dbPath := config.DBPathForProject(projectDir, "stub")
+	t.Setenv("LUMEN_FRESHNESS_TTL", "30s")
+	cfg := newTestConfigService(t, 512)
+	dbPath := configuredDBPath(cfg, projectDir, "stub")
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -1264,10 +1322,9 @@ func TestGetOrCreate_DoesNotPrePopulateTTLFromOldIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Setenv("LUMEN_FRESHNESS_TTL", "30s")
 	ic := &indexerCache{
 		embedder: &stubEmbedder{},
-		cfg:      newTestConfigService(t, 512),
+		cfg:      cfg,
 	}
 	idx, _, _, err := ic.getOrCreate(projectDir, "")
 	if err != nil {
@@ -1304,7 +1361,7 @@ func TestGetOrCreate_ReturnsSeedWarningWhenSeedFails(t *testing.T) {
 		embedder:      &stubEmbedder{},
 		cfg:           newTestConfigService(t, 512),
 		findDonorFunc: func(_, _ string) string { return "/fake/donor.db" },
-		seedFunc: func(_, _ string) (bool, error) {
+		seedFunc: func(_ context.Context, _, _, _ string) (bool, error) {
 			return false, fmt.Errorf("permission denied")
 		},
 	}
@@ -1319,6 +1376,185 @@ func TestGetOrCreate_ReturnsSeedWarningWhenSeedFails(t *testing.T) {
 	}
 	if !strings.Contains(seedWarning, "permission denied") {
 		t.Fatalf("expected seedWarning to mention 'permission denied', got: %q", seedWarning)
+	}
+}
+
+func TestGetOrCreate_SeedCancelledByClose(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", tmpDir)
+
+	projectDir := filepath.Join(tmpDir, "project")
+	if err := os.MkdirAll(projectDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	closeCtx, closeFn := context.WithCancel(context.Background())
+	seedStarted := make(chan struct{})
+	seedResult := make(chan error, 1)
+	ic := &indexerCache{
+		embedder:      &stubEmbedder{},
+		cfg:           newTestConfigService(t, 512),
+		closeCtx:      closeCtx,
+		closeFn:       closeFn,
+		findDonorFunc: func(_, _ string) string { return "/fake/donor.db" },
+		seedFunc: func(ctx context.Context, _, _, _ string) (bool, error) {
+			close(seedStarted)
+			<-ctx.Done()
+			seedResult <- ctx.Err()
+			return false, ctx.Err()
+		},
+	}
+
+	getDone := make(chan error, 1)
+	go func() {
+		_, _, _, err := ic.getOrCreate(projectDir, "")
+		getDone <- err
+	}()
+
+	select {
+	case <-seedStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("seed did not start")
+	}
+
+	closeDone := make(chan struct{})
+	go func() {
+		ic.Close()
+		close(closeDone)
+	}()
+
+	select {
+	case <-closeDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close blocked while getOrCreate waited for the seed lock")
+	}
+	if err := <-seedResult; !errors.Is(err, context.Canceled) {
+		t.Fatalf("seed context error = %v, want context.Canceled", err)
+	}
+	if err := <-getDone; err != nil {
+		t.Fatalf("getOrCreate: %v", err)
+	}
+}
+
+func TestGetOrCreateSupportsNilConfig(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	projectDir := t.TempDir()
+	ic := &indexerCache{embedder: &stubEmbedder{}, log: discardLog}
+	idx, _, _, err := ic.getOrCreate(projectDir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ic.maxChunkTokens() != 0 || ic.vectorStorage() != "int8" {
+		t.Fatalf("nil-config defaults = %d, %q", ic.maxChunkTokens(), ic.vectorStorage())
+	}
+	if err := idx.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLegacyMigrationPreparationRunsInBackgroundIndexing(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	projectDir := t.TempDir()
+	cfg := newTestConfigService(t, 512)
+	original := prepareMigrationFunc
+	t.Cleanup(func() { prepareMigrationFunc = original })
+	prepareCalls := 0
+	prepareMigrationFunc = func(_ *index.Indexer, gotProject, _ string) error {
+		prepareCalls++
+		if gotProject != projectDir {
+			t.Errorf("project = %q, want %q", gotProject, projectDir)
+			return nil
+		}
+		return nil
+	}
+	ic := &indexerCache{
+		embedder: &stubEmbedder{},
+		cfg:      cfg,
+		log:      discardLog,
+		ensureFreshFunc: func(_ context.Context, _ *index.Indexer, _ string, _ index.ProgressFunc) (bool, index.Stats, error) {
+			if prepareCalls != 1 {
+				t.Errorf("PrepareLegacyMigration calls before EnsureFresh = %d, want 1", prepareCalls)
+				return false, index.Stats{}, nil
+			}
+			return false, index.Stats{}, nil
+		},
+	}
+	idx, effectiveRoot, _, err := ic.getOrCreate(projectDir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = idx.Close() }()
+	if prepareCalls != 0 {
+		t.Fatalf("PrepareLegacyMigration ran during getOrCreate: %d calls", prepareCalls)
+	}
+	input := SemanticSearchInput{Cwd: projectDir, Path: projectDir, Query: "test"}
+	if _, err := ic.ensureIndexed(idx, input, effectiveRoot, ic.dbPath(effectiveRoot, "stub"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if prepareCalls != 1 {
+		t.Fatalf("PrepareLegacyMigration calls = %d, want 1", prepareCalls)
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for {
+		ic.mu.RLock()
+		active := ic.reindexing[cacheKey(effectiveRoot, "stub")]
+		ic.mu.RUnlock()
+		if !active {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("background reindex state was not cleared")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	ic.mu.Lock()
+	for key, entry := range ic.cache {
+		entry.lastCheckedAt = time.Time{}
+		ic.cache[key] = entry
+	}
+	ic.mu.Unlock()
+	if _, err := ic.ensureIndexed(idx, input, effectiveRoot, ic.dbPath(effectiveRoot, "stub"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if prepareCalls != 1 {
+		t.Fatalf("PrepareLegacyMigration calls after second refresh = %d, want 1", prepareCalls)
+	}
+}
+
+func TestStartDailyCleanupIsAsyncAndTracked(t *testing.T) {
+	original := runDailyCleanupFunc
+	started := make(chan struct{})
+	release := make(chan struct{})
+	runDailyCleanupFunc = func(string, time.Time, *slog.Logger) {
+		close(started)
+		<-release
+	}
+	t.Cleanup(func() { runDailyCleanupFunc = original })
+
+	ic := &indexerCache{}
+	ic.startDailyCleanup(t.TempDir(), time.Now(), discardLog)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("daily cleanup did not start")
+	}
+
+	closeDone := make(chan struct{})
+	go func() {
+		ic.Close()
+		close(closeDone)
+	}()
+	select {
+	case <-closeDone:
+		t.Fatal("Close returned before tracked daily cleanup completed")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-closeDone:
+	case <-time.After(time.Second):
+		t.Fatal("Close did not return after daily cleanup completed")
 	}
 }
 
@@ -1385,7 +1621,7 @@ func TestEnsureIndexed_FreshnessTTL(t *testing.T) {
 		Limit: 8,
 	}
 
-	dbPath := config.DBPathForProject(effectiveRoot, ic.embedder.ModelName())
+	dbPath := ic.dbPath(effectiveRoot, ic.embedder.ModelName())
 
 	// First call: no TTL entry yet — runs EnsureFresh and records lastCheckedAt.
 	_, err = ic.ensureIndexed(idx, input, effectiveRoot, dbPath, nil)
@@ -1567,7 +1803,7 @@ func TestEnsureIndexed_SkipsMerkleWalkWhenRecentlyIndexedExternally(t *testing.T
 	tmpDir := t.TempDir()
 	dbPath := filepath.Join(tmpDir, "test.db")
 
-	idx, err := index.NewIndexer(dbPath, &stubEmbedder{}, 512)
+	idx, err := index.NewIndexerForProject(dbPath, &stubEmbedder{}, 512, "int8", tmpDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1575,7 +1811,14 @@ func TestEnsureIndexed_SkipsMerkleWalkWhenRecentlyIndexedExternally(t *testing.T
 
 	// Simulate an external process (e.g. lumen index from SessionStart) having
 	// recently written last_indexed_at to the DB.
-	if err := writeDBWithLastIndexedAt(t, dbPath, time.Now().Add(-5*time.Second)); err != nil {
+	external, err := store.NewCollection(dbPath, 4, "int8", tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := external.SetMeta("last_indexed_at", time.Now().Add(-5*time.Second).UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	if err := external.Close(); err != nil {
 		t.Fatal(err)
 	}
 

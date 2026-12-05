@@ -48,6 +48,8 @@ func init() {
 	hookCmd.AddCommand(hookPreToolUseCmd)
 
 	hookSessionStartCmd.Flags().StringVar(&hookSessionStartHost, "host", hookHostClaude, "Hook host output format")
+	hookSessionStartCmd.Flags().StringVar(&hookSessionStartPluginName, "plugin-name", "", "Claude Code plugin name")
+	hookPreToolUseCmd.Flags().StringVar(&hookPreToolUsePluginName, "plugin-name", "", "Claude Code plugin name")
 }
 
 var hookCmd = &cobra.Command{
@@ -55,7 +57,11 @@ var hookCmd = &cobra.Command{
 	Short: "Hook handlers for AI coding agent integration",
 }
 
-var hookSessionStartHost string
+var (
+	hookSessionStartHost       string
+	hookSessionStartPluginName string
+	hookPreToolUsePluginName   string
+)
 
 var hookSessionStartCmd = &cobra.Command{
 	Use:   "session-start [mcp-name]",
@@ -104,7 +110,7 @@ func runHookSessionStart(_ *cobra.Command, args []string) error {
 		cwd, _ = os.Getwd()
 	}
 
-	content := generateSessionContextForHost(host, mcpName, cwd)
+	content := generateSessionContextForHost(host, mcpName, hookSessionStartPluginName, cwd)
 	out := sessionStartOutput(host, content)
 
 	enc := json.NewEncoder(os.Stdout)
@@ -112,16 +118,23 @@ func runHookSessionStart(_ *cobra.Command, args []string) error {
 	return enc.Encode(out)
 }
 
-func generateSessionContextForHost(host, mcpName, cwd string) string {
-	return generateSessionContextInternalWithDirective(sessionStartDirective(host, mcpName), cwd, config.FindDonorIndex, spawnBackgroundIndexer)
+func generateSessionContextForHost(host, mcpName, pluginName, cwd string) string {
+	return generateSessionContextInternalWithDirective(sessionStartDirective(host, mcpName, pluginName), cwd, config.FindDonorIndex, spawnBackgroundIndexer)
 }
 
-func sessionStartDirective(host, mcpName string) string {
+func sessionStartDirective(host, mcpName, pluginName string) string {
 	if host == hookHostCursor {
 		return "Use the Lumen semantic_search tool first for any code discovery task — before Grep, Bash, or Read."
 	}
-	toolRef := "mcp__" + mcpName + "__semantic_search"
-	return "Call " + toolRef + " first for any code discovery task — before Grep, Bash, or Read."
+	toolRef := mcpToolReference(pluginName, mcpName, "semantic_search")
+	return "Load and call " + toolRef + " first for any code discovery task — before Grep, Bash, or Read."
+}
+
+func mcpToolReference(pluginName, mcpName, toolName string) string {
+	if pluginName != "" {
+		mcpName = "plugin_" + pluginName + "_" + mcpName
+	}
+	return "mcp__" + mcpName + "__" + toolName
 }
 
 func generateSessionContextInternalWithDirective(directive, cwd string, findDonor func(string, string) string, bgIndexer func(string)) string {
@@ -142,7 +155,7 @@ func generateSessionContextInternalWithDirective(directive, cwd string, findDono
 		cwd = ancestor
 	}
 
-	dbPath := config.DBPathForProject(cwd, modelName)
+	dbPath := configuredDBPath(cfg, cwd, modelName)
 	if _, err := os.Stat(dbPath); err != nil {
 		// No index yet — kick off background pre-warming so the first search
 		// in this session doesn't pay the full seed + embed cost synchronously.
@@ -153,24 +166,37 @@ func generateSessionContextInternalWithDirective(directive, cwd string, findDono
 		return directive + " No index yet — indexing in background."
 	}
 
-	s, err := store.New(dbPath, dims)
+	s, err := store.NewCollection(dbPath, dims, cfg.VectorStorage(), cwd)
 	if err != nil {
 		return directive
 	}
 	defer func() { _ = s.Close() }()
 
-	// Spawn background indexer if the index is stale or has never been
-	// successfully completed. This avoids spawning on every session start
-	// when the index was recently updated.
-	if val, metaErr := s.GetMeta("last_indexed_at"); metaErr != nil || val == "" {
-		bgIndexer(cwd)
-	} else if t, parseErr := time.Parse(time.RFC3339, val); parseErr != nil || time.Since(t) > backgroundIndexStaleness {
-		bgIndexer(cwd)
-	}
-
 	stats, err := s.Stats()
 	if err != nil {
 		return directive
+	}
+
+	// An index is only ready after a successful indexing pass produced chunks.
+	// A database can exist (and even contain file rows) after embedding failed;
+	// announcing that state as ready hides broken model/backend installations.
+	lastIndexedAt, metaErr := s.GetMeta("last_indexed_at")
+	lastIndexError, _ := s.GetMeta(store.MetaLastIndexError)
+	completed := metaErr == nil && lastIndexedAt != ""
+	stale := true
+	if completed {
+		if t, parseErr := time.Parse(time.RFC3339, lastIndexedAt); parseErr == nil {
+			stale = time.Since(t) > backgroundIndexStaleness
+		}
+	}
+	if !completed || stale || stats.TotalChunks == 0 || lastIndexError != "" {
+		bgIndexer(cwd)
+	}
+	if lastIndexError != "" {
+		return fmt.Sprintf("Lumen index unhealthy: last indexing attempt failed (%d files, %d chunks available) — retrying in background. %s", stats.TotalFiles, stats.TotalChunks, directive)
+	}
+	if !completed || stats.TotalChunks == 0 {
+		return fmt.Sprintf("Lumen index not ready: %d files, %d chunks indexed — indexing in background. %s", stats.TotalFiles, stats.TotalChunks, directive)
 	}
 
 	symbols, _ := s.TopSymbols(10)
@@ -190,7 +216,7 @@ func generateSessionContextInternalWithDirective(directive, cwd string, findDono
 // findDonor and bgIndexer are injected so tests can verify behaviour without
 // spawning real processes or requiring a live git repository.
 func generateSessionContextInternal(cwd string, findDonor func(string, string) string, bgIndexer func(string)) string {
-	return generateSessionContextInternalWithDirective(sessionStartDirective(hookHostClaude, "lumen"), cwd, findDonor, bgIndexer)
+	return generateSessionContextInternalWithDirective(sessionStartDirective(hookHostClaude, "lumen", ""), cwd, findDonor, bgIndexer)
 }
 
 func normalizeHookHost(host string) (string, error) {
@@ -243,7 +269,7 @@ func runHookPreToolUse(_ *cobra.Command, args []string) error {
 		return nil
 	}
 
-	result := evaluateToolCall(input, mcpName)
+	result := evaluateToolCall(input, mcpName, hookPreToolUsePluginName)
 	if result == nil {
 		// Silent allow — exit 0 with no stdout.
 		return nil
@@ -257,7 +283,7 @@ func runHookPreToolUse(_ *cobra.Command, args []string) error {
 // evaluateToolCall determines whether a tool call should be intercepted
 // with a suggestion to use semantic search instead.
 // Returns nil for silent allow (no output), or a hookOutput with a suggestion.
-func evaluateToolCall(input preToolUseInput, mcpName string) *hookOutput {
+func evaluateToolCall(input preToolUseInput, mcpName, pluginName string) *hookOutput {
 	switch input.ToolName {
 	case "Grep", "Glob":
 		// Always suggest semantic search for any file/code search.
@@ -270,12 +296,12 @@ func evaluateToolCall(input preToolUseInput, mcpName string) *hookOutput {
 		return nil
 	}
 
-	toolRef := "mcp__" + mcpName + "__semantic_search"
+	toolRef := mcpToolReference(pluginName, mcpName, "semantic_search")
 	return &hookOutput{
 		HookSpecificOutput: hookSpecificOutput{
 			HookEventName: "PreToolUse",
 			AdditionalContext: fmt.Sprintf(
-				"Use %s instead of Grep/Glob/find/rg for significantly faster and better search results to reduce context window use and give better quality results.",
+				"Load and call %s instead of Grep/Glob/find/rg for significantly faster and better search results to reduce context window use and give better quality results.",
 				toolRef,
 			),
 		},
