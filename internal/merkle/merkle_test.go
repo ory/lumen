@@ -243,6 +243,12 @@ func TestBuildTree_SkipsPermissionDeniedFile(t *testing.T) {
 	}
 }
 
+func TestBuildTree_MissingRoot(t *testing.T) {
+	if _, err := BuildTree(filepath.Join(t.TempDir(), "missing"), nil); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("missing root: got %v, want fs.ErrNotExist", err)
+	}
+}
+
 func TestIsSkippableReadErr(t *testing.T) {
 	cases := []struct {
 		name string

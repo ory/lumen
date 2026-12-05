@@ -96,6 +96,9 @@ func collectFilePaths(rootDir string, skip SkipFunc) ([]string, error) {
 	var relPaths []string
 	err := filepath.WalkDir(rootDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
+			if path == rootDir && !os.IsPermission(err) {
+				return err
+			}
 			if isSkippableReadErr(err) {
 				if d != nil && d.IsDir() {
 					return filepath.SkipDir
