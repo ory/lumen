@@ -3,6 +3,9 @@
 # Runs entirely offline — no real HTTP calls are made.
 set -euo pipefail
 
+# Exercise only the plugin roots created by this suite.
+unset CLAUDE_PLUGIN_ROOT CURSOR_PLUGIN_ROOT PLUGIN_ROOT PLUGIN_DATA
+
 PASS=0
 FAIL=0
 
