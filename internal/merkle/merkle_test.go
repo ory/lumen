@@ -15,7 +15,9 @@
 package merkle
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -238,6 +240,55 @@ func TestBuildTree_SkipsPermissionDeniedFile(t *testing.T) {
 	}
 	if _, ok := tree.Files["secret.go"]; ok {
 		t.Error("expected secret.go to be skipped")
+	}
+}
+
+func TestBuildTree_MissingRoot(t *testing.T) {
+	if _, err := BuildTree(filepath.Join(t.TempDir(), "missing"), nil); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("missing root: got %v, want fs.ErrNotExist", err)
+	}
+}
+
+func TestIsSkippableReadErr(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"permission", &fs.PathError{Op: "open", Path: "x", Err: fs.ErrPermission}, true},
+		{"not-exist", &fs.PathError{Op: "open", Path: "x", Err: fs.ErrNotExist}, true},
+		{"wrapped not-exist", fmt.Errorf("read x: %w", fs.ErrNotExist), true},
+		{"wrapped permission", fmt.Errorf("read x: %w", fs.ErrPermission), true},
+		{"generic", errors.New("disk on fire"), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isSkippableReadErr(tc.err); got != tc.want {
+				t.Errorf("isSkippableReadErr(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestHashFilesInParallel_SkipsVanishedFile exercises the read phase directly:
+// a path that was collected during the walk but no longer exists when hashed
+// (a TOCTOU race, common for temp/cache files) must be skipped, not abort the
+// whole build. Cross-platform: os.ReadFile of a missing path yields
+// fs.ErrNotExist on every OS.
+func TestHashFilesInParallel_SkipsVanishedFile(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "present.go", "package main\n")
+
+	tree, err := hashFilesInParallel(dir, []string{"present.go", "ghost.go"})
+	if err != nil {
+		t.Fatalf("vanished file should be skipped, got: %v", err)
+	}
+	if _, ok := tree.Files["present.go"]; !ok {
+		t.Error("expected present.go in tree")
+	}
+	if _, ok := tree.Files["ghost.go"]; ok {
+		t.Error("expected ghost.go (vanished) to be skipped")
 	}
 }
 
