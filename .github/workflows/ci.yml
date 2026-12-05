@@ -225,8 +225,8 @@ jobs:
           go-version: '1.26'
           cache: true
 
-      - name: Unix script tests
-        if: runner.os != 'Windows'
+      - name: Bash launcher tests
+        shell: bash
         run: bash scripts/test_run.sh
 
       - name: Windows dispatch test (cmd /c PATHEXT + clean stdout)

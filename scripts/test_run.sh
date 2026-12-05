@@ -3,6 +3,9 @@
 # Runs entirely offline — no real HTTP calls are made.
 set -euo pipefail
 
+# Exercise only the plugin roots created by this suite.
+unset CLAUDE_PLUGIN_ROOT CURSOR_PLUGIN_ROOT PLUGIN_ROOT PLUGIN_DATA
+
 PASS=0
 FAIL=0
 
@@ -113,7 +116,7 @@ BIN_DIR="${TMP_DIR}/bin"
 mkdir -p "$BIN_DIR"
 
 # Simulate: only downloaded binary present → should pick lumen-os-arch
-touch "${BIN_DIR}/lumen-linux-amd64"
+printf '#!/usr/bin/env bash\nexit 0\n' > "${BIN_DIR}/lumen-linux-amd64"
 chmod +x "${BIN_DIR}/lumen-linux-amd64"
 
 FOUND=""
@@ -124,7 +127,7 @@ assert_eq "picks lumen-linux-amd64 when lumen absent" \
   "${BIN_DIR}/lumen-linux-amd64" "$FOUND"
 
 # Simulate: both present → local dev build wins
-touch "${BIN_DIR}/lumen"
+printf '#!/usr/bin/env bash\nexit 0\n' > "${BIN_DIR}/lumen"
 chmod +x "${BIN_DIR}/lumen"
 
 FOUND=""
@@ -181,17 +184,27 @@ echo "=== stdio download-on-first-run integration test ==="
   _FAKE_CURL_DIR="$(mktemp -d)"
   trap 'rm -rf "$_PLUGIN_ROOT" "$_PLUGIN_DATA" "$_FAKE_CURL_DIR"' EXIT
 
-  OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
-  ARCH_RAW="$(uname -m)"
-  case "$ARCH_RAW" in x86_64) ARCH="amd64" ;; aarch64) ARCH="arm64" ;; *) ARCH="$ARCH_RAW" ;; esac
-  _EXPECTED_BINARY="${_PLUGIN_DATA}/bin/lumen-${OS}-${ARCH}"
+  # Use a Windows ARM64 uname on every CI runner. The release is amd64-only.
+  cat > "${_FAKE_CURL_DIR}/uname" <<'UNAME'
+#!/usr/bin/env bash
+case "$1" in
+  -s) echo MINGW64_NT-10.0-ARM64 ;;
+  -m) echo aarch64 ;;
+esac
+UNAME
+  chmod +x "${_FAKE_CURL_DIR}/uname"
+  _EXPECTED_BINARY="${_PLUGIN_DATA}/bin/lumen-windows-amd64.exe"
 
   mkdir -p "${_PLUGIN_ROOT}/.codex-plugin"
   printf '{\n  "name": "lumen",\n  "version": "0.0.1"\n}\n' > "${_PLUGIN_ROOT}/.codex-plugin/plugin.json"
 
-  # Stub curl: write a minimal executable to the -o destination and succeed
+  # Accept only the published Windows asset URL for the pinned version.
   cat > "${_FAKE_CURL_DIR}/curl" <<'FAKECURL'
 #!/usr/bin/env bash
+case " $* " in
+  *" https://github.com/ory/lumen/releases/download/v0.0.1/lumen-0.0.1-windows-amd64.exe "*) ;;
+  *) exit 22 ;;
+esac
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) mkdir -p "$(dirname "$2")"; printf '#!/usr/bin/env bash\nexit 0\n' > "$2"; chmod +x "$2"; shift 2 ;;
@@ -216,6 +229,21 @@ FAKECURL
     exit 1
   fi
   echo "  PASS: Codex plugin manifest resolves and download uses PLUGIN_DATA"
+
+  # With a bundled Windows executable, the launcher must run it without curl,
+  # even when a writable cache already contains a binary for the same release.
+  mkdir -p "${_PLUGIN_ROOT}/bin"
+  printf '%s\n' '#!/usr/bin/env bash' 'echo "bundled:$1"' > "${_PLUGIN_ROOT}/bin/lumen-windows-amd64.exe"
+  chmod +x "${_PLUGIN_ROOT}/bin/lumen-windows-amd64.exe"
+  printf '%s\n' '#!/usr/bin/env bash' 'touch "$CURL_CALLED"' 'exit 22' > "${_FAKE_CURL_DIR}/curl"
+  actual=$(PLUGIN_ROOT="${_PLUGIN_ROOT}" PLUGIN_DATA="${_PLUGIN_DATA}" \
+    PATH="${_FAKE_CURL_DIR}:${PATH}" CURL_CALLED="${_FAKE_CURL_DIR}/called" \
+    bash "${_SCRIPT_DIR}/run" version) || exit 1
+  if [ "$actual" != "bundled:version" ] || [ -e "${_FAKE_CURL_DIR}/called" ]; then
+    echo "  FAIL: bundled Windows executable should receive version without a download"
+    exit 1
+  fi
+  echo "  PASS: real launcher runs bundled Windows executable ahead of cached binary"
 ) && PASS=$((PASS + 1)) || FAIL=$((FAIL + 1))
 
 echo ""
@@ -325,7 +353,10 @@ echo "=== stdio first-install MCP handshake test ==="
     aarch64) _ARCH="arm64" ;;
     *)       _ARCH="$_ARCH_RAW" ;;
   esac
-  _EXPECTED_BINARY="${_TMPROOT}/bin/lumen-${_OS}-${_ARCH}"
+  case "$_OS" in
+    mingw*|msys*|cygwin*|windows*) _EXPECTED_BINARY="${_TMPROOT}/bin/lumen-windows-amd64.exe" ;;
+    *) _EXPECTED_BINARY="${_TMPROOT}/bin/lumen-${_OS}-${_ARCH}" ;;
+  esac
 
   _MOCK_BIN="${_MOCK_BIN_DIR}/mock_lumen"
   if ! (cd "${_REPO_ROOT}" && CGO_ENABLED=0 go build -o "${_MOCK_BIN}" ./scripts/testdata/mock_mcp_server) >"${_TMPROOT}/mock_build.log" 2>&1; then

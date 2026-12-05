@@ -34,6 +34,14 @@ if exist "%PACKAGE_ROOT%\bin\lumen.exe" set "BINARY=%PACKAGE_ROOT%\bin\lumen.exe
 if not defined BINARY if exist "%PACKAGE_ROOT%\bin\lumen-windows-%ARCH%.exe" set "BINARY=%PACKAGE_ROOT%\bin\lumen-windows-%ARCH%.exe"
 if not defined BINARY if exist "%BINARY_ROOT%\bin\lumen-windows-%ARCH%.exe" set "BINARY=%BINARY_ROOT%\bin\lumen-windows-%ARCH%.exe"
 
+:: Releases ship Windows amd64 only. Prefer a native ARM64 build above,
+:: then reuse or download the amd64 executable for Windows emulation.
+if not defined BINARY if "%ARCH%"=="arm64" (
+  set "ARCH=amd64"
+  if exist "%PACKAGE_ROOT%\bin\lumen-windows-amd64.exe" set "BINARY=%PACKAGE_ROOT%\bin\lumen-windows-amd64.exe"
+  if not defined BINARY if exist "%BINARY_ROOT%\bin\lumen-windows-amd64.exe" set "BINARY=%BINARY_ROOT%\bin\lumen-windows-amd64.exe"
+)
+
 :: Download on first run if binary is missing
 if not defined BINARY (
   set "BINARY=%BINARY_ROOT%\bin\lumen-windows-%ARCH%.exe"

@@ -28,8 +28,7 @@ $buildOK  = $false
 $proc     = $null
 
 try {
-    $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'amd64' }
-    $expectedBinary = Join-Path $PluginData "bin\lumen-windows-$arch.exe"
+    $expectedBinary = Join-Path $PluginData 'bin\lumen-windows-amd64.exe'
 
     # Build the mock MCP server — pure Go, no CGO.
     $mockBin = Join-Path $MockBinDir 'mock_lumen.exe'
@@ -91,6 +90,10 @@ exit /b 0
         $psi.RedirectStandardError  = $true
         $psi.CreateNoWindow = $true
         $psi.WorkingDirectory = $RepoRoot
+        # Exercise an ARM64 host with only the published amd64 release available.
+        $psi.Environment['PROCESSOR_ARCHITECTURE'] = 'ARM64'
+        [void]$psi.Environment.Remove('CLAUDE_PLUGIN_ROOT')
+        [void]$psi.Environment.Remove('CURSOR_PLUGIN_ROOT')
         $psi.Environment['PLUGIN_ROOT'] = $TmpRoot
         $psi.Environment['PLUGIN_DATA'] = $PluginData
         $psi.Environment['LUMEN_MOCK_BINARY']  = $mockBin

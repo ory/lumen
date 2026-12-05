@@ -15,21 +15,37 @@ case "$ARCH" in
   aarch64) ARCH="arm64" ;;
 esac
 
+# Git Bash, MSYS2 and Cygwin include the Windows build in uname -s.
+EXT=""
+case "$OS" in
+  mingw*|msys*|cygwin*|windows*) OS=windows; EXT=.exe ;;
+esac
+
 # Find binary: check bin/ first, then goreleaser dist/ output, then download
 BINARY=""
 for candidate in \
   "${PACKAGE_ROOT}/bin/lumen" \
-  "${PACKAGE_ROOT}/bin/lumen-${OS}-${ARCH}" \
-  "${BINARY_ROOT}/bin/lumen-${OS}-${ARCH}"; do
+  "${PACKAGE_ROOT}/bin/lumen${EXT}" \
+  "${PACKAGE_ROOT}/bin/lumen-${OS}-${ARCH}${EXT}" \
+  "${BINARY_ROOT}/bin/lumen-${OS}-${ARCH}${EXT}"; do
   if [ -x "$candidate" ]; then
     BINARY="$candidate"
     break
   fi
 done
 
+# Releases ship Windows amd64 only. Prefer native ARM64 builds above,
+# then reuse an amd64 binary under emulation or download the published asset.
+if [ -z "$BINARY" ] && [ "$OS" = windows ] && [ "$ARCH" = arm64 ]; then
+  ARCH=amd64
+  for candidate in "${PACKAGE_ROOT}/bin/lumen-windows-amd64.exe" "${BINARY_ROOT}/bin/lumen-windows-amd64.exe"; do
+    if [ -x "$candidate" ]; then BINARY="$candidate"; break; fi
+  done
+fi
+
 # Download on first run if no binary found
 if [ -z "$BINARY" ]; then
-  BINARY="${BINARY_ROOT}/bin/lumen-${OS}-${ARCH}"
+  BINARY="${BINARY_ROOT}/bin/lumen-${OS}-${ARCH}${EXT}"
 
   REPO="ory/lumen"
 
@@ -52,7 +68,7 @@ if [ -z "$BINARY" ]; then
     exit 1
   fi
 
-  ASSET="lumen-${VERSION#v}-${OS}-${ARCH}"
+  ASSET="lumen-${VERSION#v}-${OS}-${ARCH}${EXT}"
   URL="https://github.com/${REPO}/releases/download/${VERSION}/${ASSET}"
 
   echo "Downloading lumen ${VERSION} for ${OS}/${ARCH}..." >&2
@@ -79,7 +95,7 @@ if [ -z "$BINARY" ]; then
 
     echo "Falling back to ${LATEST_TAG}..." >&2
     VERSION="$LATEST_TAG"
-    ASSET="lumen-${VERSION#v}-${OS}-${ARCH}"
+    ASSET="lumen-${VERSION#v}-${OS}-${ARCH}${EXT}"
     URL="https://github.com/${REPO}/releases/download/${VERSION}/${ASSET}"
 
     curl -fL --progress-bar --max-time 300 --retry 3 --retry-delay 2 "$URL" -o "$BINARY"
