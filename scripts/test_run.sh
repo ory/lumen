@@ -229,6 +229,21 @@ FAKECURL
     exit 1
   fi
   echo "  PASS: Codex plugin manifest resolves and download uses PLUGIN_DATA"
+
+  # With a bundled Windows executable, the launcher must run it without curl,
+  # even when a writable cache already contains a binary for the same release.
+  mkdir -p "${_PLUGIN_ROOT}/bin"
+  printf '%s\n' '#!/usr/bin/env bash' 'echo "bundled:$1"' > "${_PLUGIN_ROOT}/bin/lumen-windows-amd64.exe"
+  chmod +x "${_PLUGIN_ROOT}/bin/lumen-windows-amd64.exe"
+  printf '%s\n' '#!/usr/bin/env bash' 'touch "$CURL_CALLED"' 'exit 22' > "${_FAKE_CURL_DIR}/curl"
+  actual=$(PLUGIN_ROOT="${_PLUGIN_ROOT}" PLUGIN_DATA="${_PLUGIN_DATA}" \
+    PATH="${_FAKE_CURL_DIR}:${PATH}" CURL_CALLED="${_FAKE_CURL_DIR}/called" \
+    bash "${_SCRIPT_DIR}/run" version) || exit 1
+  if [ "$actual" != "bundled:version" ] || [ -e "${_FAKE_CURL_DIR}/called" ]; then
+    echo "  FAIL: bundled Windows executable should receive version without a download"
+    exit 1
+  fi
+  echo "  PASS: real launcher runs bundled Windows executable ahead of cached binary"
 ) && PASS=$((PASS + 1)) || FAIL=$((FAIL + 1))
 
 echo ""
